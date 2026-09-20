@@ -10,7 +10,8 @@
 ### dependencies is very useful to have.
 ###
 ### Data is passed to most charts as a "data-frame", which is a table mapping keyword (or any Janet value) column names
-### to arrays of data points, usually numbers.
+### to arrays of data points, usually numbers. The columns of a data-frame are considered to be the sorted keys of table or struct.
+### Many visualizations will infer the X column as the "first" column and the Y column as the second column.
 ###
 ### Data frame example:
 ###
@@ -33,11 +34,11 @@
 ### [x] - bar chart
 ### [x] - area chart
 ### [x] - horizontal bar charts
-### [ ] - multi-bar charts
+### [x] - multi-bar charts
 ### [ ] - flame graph
-### [ ] - packing chart (alternative to pie-charts)
+### [x] - packing chart (treemap, alternative to pie-charts)
 ### [x] - heat map
-### [ ] - more graphics for scatter plots besides rings.
+### [x] - more graphics for scatter plots besides rings.
 ### [ ] - error bars on line chart
 ### [ ] - fill between chart
 ### [ ] - attributed text for captions and annotations
@@ -375,7 +376,7 @@
     (errorf "unknown color map %v - expect function, array, tuple, table, struct, number, table, or keyword, got %v" cmap)))
 
 ###
-### Argument groups
+### Legends
 ###
 
 (defn draw-legend
@@ -972,7 +973,7 @@
 
     # Plot lines between points
     (def line-style2 (get line-style-per-column ycol line-style))
-    (enum line-style2 :plot :stipple :fine-stipple :stroke :bar :multi-bar :none :area)
+    (enum line-style2 :plot :stipple :fine-stipple :stroke :stroke-stipple :bar :multi-bar :none :area)
     (def multi-bar (= line-style2 :multi-bar)) # multi-bar and bar share most of the same code
     (case (if multi-bar :bar line-style2)
 
@@ -1000,6 +1001,10 @@
       :stroke
       (do
         (g/stroke-path canvas pts graph-color stroke-thickness))
+
+      :stroke-stipple
+      (do
+        (g/stroke-path canvas pts graph-color stroke-thickness false (* 8 stroke-thickness) (* 4 stroke-thickness)))
 
       :area
       (do
@@ -1134,12 +1139,15 @@
   * :scatter - set to true to disable lines connecting points
   * :legend - set to true to add a legend to the top of the chart
   * :legend-map - a dictionary mapping column names to pretty text for the chart
+  * :legend-labels - optional list of y-column names to display in the legend
   * :legend-padding - extra padding around legend area
   * :point-radius - radius of points when drawing a scatter plot
   * :line-style - How to draw lines. Can be one of :stroke, :plot, :none, :bar, :area, or :stipple. Default is :plot.
   * :line-style-per-column - Optional dictionary to override line style by y-column name.
   * :super-sample - Super Sample anti-aliasing for chart lines. Is a bit slow, but makes smooth plots. Works best with :stroke and :bar
   * :stroke-thickness - thickness in pixels of the stroke of the graph when :line-type = :stroke
+  * :annotate - an optional function to add annotations to a rendered chart. This function should take 3 arguments:
+      (fn callback [view to-pixel to-metric] ...)
 
   Axis Boundaries
   * :x-min - minimum x coordinate on chart
@@ -1154,7 +1162,7 @@
    x-min x-max y-min y-max
    padding inner-padding inner-padding-x inner-padding-y title
    circle-points
-   scatter grid legend super-sample stroke-thickness
+   scatter grid legend legend-labels super-sample stroke-thickness
    format-x format-y
    save-as
    legend-map legend-padding
@@ -1167,6 +1175,7 @@
    x-grid-ticks y-grid-ticks
    x-labels-vertical
    grid-between-x grid-between-y
+   annotate
    transpose]
 
   # Check parameters and set defaults.
@@ -1202,7 +1211,7 @@
 
   # Check enums
   (enum grid :none :solid :stipple :fine-stipple)
-  (enum line-style :plot :stipple :fine-stipple :stroke :bar :multi-bar :none :area) # - allow for dictionary of styles
+  (enum line-style :plot :stipple :fine-stipple :stroke :stroke-stipple :bar :multi-bar :none :area) # - allow for dictionary of styles
   (enum legend :none :top :top-left :top-right :bottom-left :bottom-right)
 
   # Allow variadic shorthand
@@ -1223,14 +1232,15 @@
 
   # Add legend if legend = :top. This makes a horizontal legend just below the title with no extra framing
   (default legend-padding (max 4 (div padding 4)))
+  (default legend-labels y-columns)
   (when (= legend :top)
     (+= title-padding (div padding 2))
     (def view-width (- width padding padding))
-    (def [lw lh] (draw-legend nil :font font :padding legend-padding :labels y-columns :legend-map legend-map :view-width view-width))
+    (def [lw lh] (draw-legend nil :font font :padding legend-padding :labels legend-labels :legend-map legend-map :view-width view-width))
     (def legend-view (g/viewport canvas (math/floor (* (- width lw) 0.5)) title-padding lw lh true))
     (+= title-padding lh)
     (-= title-padding (math/floor (* 0.5 padding))) # just looks a bit better
-    (draw-legend legend-view :font font :padding legend-padding :labels y-columns :color-map color-map
+    (draw-legend legend-view :font font :padding legend-padding :labels legend-labels :color-map color-map
                  :legend-map legend-map :text-color text-color :view-width view-width))
 
   # Crop title section out of place where axis and charting will draw
@@ -1242,7 +1252,7 @@
                            (if transpose y-columns x-column)
                            (if transpose x-column y-columns)
                            x-min x-max y-min y-max))
-  (def [graph-view to-pixel-space _to-metric-space]
+  (def [graph-view to-pixel-space to-metric-space]
     (draw-axes
       :canvas view
       :padding padding :inner-padding inner-padding
@@ -1281,9 +1291,11 @@
     :bar-padding bar-padding
     :transpose transpose)
 
+  (when annotate (annotate graph-view to-pixel-space to-metric-space))
+
   # Draw internal legend if selected
   (when (index-of legend [:top-left :top-right :bottom-left :bottom-right])
-    (def [lw lh] (draw-legend nil :font font :padding legend-padding :labels y-columns :legend-map legend-map :frame false))
+    (def [lw lh] (draw-legend nil :font font :padding legend-padding :labels legend-labels :legend-map legend-map :frame false))
     (def {:width gw :height gh} (g/unpack graph-view))
     (def legend-view
       (case legend
@@ -1293,10 +1305,9 @@
         :bottom-right (g/viewport graph-view (- gw lw padding) (- gh lh padding) lw lh true)))
     (when (not= :none background-color)
       (g/fill-rect legend-view 0 0 lw lh background-color))
-    (draw-legend legend-view :font font :padding legend-padding :labels y-columns :view-width 0
+    (draw-legend legend-view :font font :padding legend-padding :labels legend-labels :view-width 0
                  :color-map color-map :legend-map legend-map :frame true))
 
-  # Save to file
   (when save-as
     (g/save save-as canvas))
 
@@ -1388,7 +1399,7 @@
   * :cell-text-fn - Function `(cell-text-fn x y)` that returns an optional string to render for each cell. If the function evaluates to nil, no text will be drawn for that cell.
 
   Data Frame Input
-  * :data - a dataframe table that contains a grid of cell
+  * :data - a data-frame table that contains a grid of cell
   * :data-scale - map numeric data to a [0.0, 1.0] range with a scale factor or function. Is the constant 1.0 by default.
   * :xs - a list of x columns - these are keys in `data`
   * :ys - (optional) keys into each column - by default this is just (range num-rows-in-data).
@@ -1591,11 +1602,45 @@
   (def xs @[])
   (def ys @[])
   (eachp [k v] x (array/push xs k) (array/push ys v))
-  @{:x xs :y ys})
+  {:x xs :y ys})
+
+(defn- convert-to-nested
+  "Convert the data-frames to a nested representation, such that the label-column
+  is used to group rows. The grouped rows will be combined into a sub-data-frame that lives
+  inside another cell in the main data-frame. This is an unnatural representation but is convenient
+  for rendering packing charts with hierarchical data."
+  [df x-column area-column label-column]
+  (def df-columns (sort (keys df)))
+  (def len (length (get df area-column)))
+  (defn append-row [to i] (each col df-columns (array/push (get to col) (get (get df col) i))) to)
+  (defn make-new [] (let [ndf @{}] (each col df-columns (put ndf col @[])) ndf))
+  (def new-df (make-new))
+  (def cat-data (assert (or (get df label-column) (array/new-filled len nil))))
+  (def nested-dfs @{})
+  # Iterate over the rows and extract/remove rows with a non-nil label
+  (for i 0 len
+    (def label-category (get cat-data i))
+    (if (= nil label-category)
+      (append-row new-df i)
+      (let [sub-df (or (get nested-dfs label-category) (set (nested-dfs label-category) (make-new)))]
+        (append-row sub-df i))))
+  # Add the nested data-frames back to our copy of the original data-frame with the groupings removed.
+  (eachp [cat-label nested-df] nested-dfs
+    (def summed-area (sum (get nested-df area-column)))
+    (put nested-df label-column nil)
+    (each col df-columns
+      (def value-array (get new-df col))
+      (array/push value-array
+                  (case col
+                    x-column cat-label
+                    area-column summed-area
+                    label-column nested-df
+                    nil))))
+  new-df)
 
 (defn plot-packing-chart
   ```
-  Draw a packing chart (relative area chart). Plot boxes for each value who sizes are proportianal to the value
+  Draw a packing chart (a.k.a relative area chart or treemap). Plot boxes for each value who sizes are proportional to the value
   they represent. A more versatile and compact alternative to pie charts, especially when there are many categories.
   Returns either a new gfx2d/image or the passed-in :canvas.
 
@@ -1605,19 +1650,21 @@
   *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
   * :color-map - a color map keyword or function used to map numbers in the range [0, 1] to a color.
 
-  Data Frame Input:
-  * :data - a dataframe table that contains a grid of cell
-  * :x-column - a column name to use a the category identifiers. Defaults to the first column.
-  * :y-column - a column name to use for the area quantities. Defaults to the second column
-  * :c-column - a column name to use for color grading. Defaults to the same as the y-column, but mapped to a range from 0 to 1.
-
-  Data Table Input:
+  Data Table Input (quick and easy method):
   * :data-map - A table or struct that maps keys as categories to values as proportional rectangle areas.
+
+  Data Frame Input:
+  * :data - a data-frame table that contains a grid of cell
+  * :x-column - a column name to use the category identifiers. Defaults to the first column.
+  * :y-column - a column name to use for the area quantities. Defaults to the second column
+  * :c-column - a column name to use for color grading. Defaults to the same as the y-column, but mapped to a range from 0 to 1, such that
+      the minimum value is a color parameter of 0 and the maximum has a color parameter of 1.
+  * :group-column - a column name that contains a label for grouping areas. Optional.
 
   Layout Parameters:
   * :omega - a number between 0 and 1 used to decide how to split rectangular areas. The default is 0.5
   * :sort-bins - If true, will sort bins from largest to smallest before layout. This usually results in better-looking charts. Default is true.
-       For custom bin ordering before layout, use a dataframe input, set sort-bins to false, and order the rows as desired.
+       For custom bin ordering before layout, use a data-frame input, set sort-bins to false, and order the rows as desired.
 
   Color and Theme:
   * :font - Font to use to draw text inside areas.
@@ -1630,7 +1677,7 @@
   [&named
    canvas width height
    data-map
-   data x-column y-column c-column
+   data x-column y-column c-column group-column
    padding inner-padding
    background-color
    text-color
@@ -1640,7 +1687,6 @@
    sort-bins]
 
   (def [canvas canvas-w canvas-h] :shadow (canvas-and-dimensions canvas width height))
-  (def canvas (g/blank canvas-w canvas-h 4))
   (default padding 2)
   (default inner-padding 2)
   (default background-color (dyn *background-color* default-background-color))
@@ -1654,7 +1700,6 @@
   (def skeys (sort (keys data)))
   (default x-column (first skeys))
   (default y-column (get skeys 1))
-  (def xs (assert (get data x-column)))
   (def ys (assert (get data y-column)))
 
   # Allow a custom color column, but use the y-column by default with a reasonable color ramp.
@@ -1663,13 +1708,47 @@
   (def value-range (- max-value min-value))
   (def color-ramp-slope (cond c-column 1 (not= 0 value-range) (/ value-range) 0))
   (def color-ramp-offset (cond c-column 0 (not= 0 value-range) (- (/ min-value value-range)) 0.5))
-  (default c-column y-column)
-  (def cs (assert (get data c-column)))
+
+  # Convert to a nested representation if we have a nested column
+  (def data :shadow (if group-column (convert-to-nested data x-column y-column group-column) data))
+  (def xs (assert (get data x-column)))
+  (def ys :shadow (assert (get data y-column)))
+  (def ns (or (if group-column (get data group-column)) (array/new-filled (length xs) nil)))
+  (def cs (assert (get data (or c-column y-column))))
 
   # Use zipped data for sorting
-  (def zipped-data (map tuple xs ys cs))
+  (def zipped-data (map tuple xs ys cs ns))
 
-  (var custom-draw nil)
+  # Nesting with labeled sub-groups
+  (defn- do-subgroup
+    [x y w h lab children]
+    (def text (string lab))
+    (def [tw th] (text-measure text font))
+    (def tscale 1)
+    (def tcolor (or text-color (if (< 0.6 (color-value background-color)) g/black g/white))) # black or white, maximizing contrast
+    (text-draw canvas (+ x (div (- w tw) 2)) (+ y inner-padding)
+               text tcolor font tscale 0)
+    (def h :shadow (- h th inner-padding))
+    (def y :shadow (+ y th inner-padding))
+    # Recurse on new view port
+    (def group-padding (* 2 inner-padding))
+    (def view (g/viewport canvas (+ group-padding x) y (- w (* 2 group-padding)) (- h group-padding)))
+    (plot-packing-chart :canvas view
+                        :x-column x-column
+                        :y-column y-column
+                        :c-column c-column
+                        :group-column group-column
+                        :data children # children-as-data
+                        :color-map color-map
+                        :sort-bins sort-bins
+                        :font font
+                        :background-color background-color
+                        :inner-padding inner-padding
+                        :padding padding
+                        :omega omega
+                        :no-text-resize no-text-resize
+                        :text-color text-color)
+    nil)
 
   # Preprocess data
   (each y ys (assert (>= y 0) "cannot have area measurements less than 0"))
@@ -1687,8 +1766,8 @@
     # Leaf cases
     (when (empty? categories) (break))
     (when (= 1 (length categories))
-      (def [cat area colort] (first categories))
-      (when custom-draw (break (custom-draw x y w h cat area colort)))
+      (def [cat area colort children] (first categories))
+      (when (dictionary? children) (break (do-subgroup x y w h cat children)))
       (def text (string cat))
       (def t (+ color-ramp-offset (* color-ramp-slope colort)))
       (def color (cmap t cat))
