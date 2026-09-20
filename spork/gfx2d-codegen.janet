@@ -61,7 +61,7 @@
 ### [ ] - color and otherwise anotated text w/ VT100 escape codes (allow for pretty printing w/ colors)
 ### [x] - remove prototype fill in default build (leave code for testing purposes)
 ### [x] - vector font rendering
-### [ ] - anti-aliasing w/ mutli-sampling and/or analysis
+### [x] - anti-aliasing w/ mutli-sampling and/or analysis
 ### [x] - shaders using cjanet-jit - "fill" and "stroke" shaders
 ### [x] - multithreading
 ### [ ] - Image analysis and statistics (RMSE, histogram, k-means, etc.)
@@ -497,7 +497,7 @@
     (return img)))
 
 ##
-## Color Constants
+## Colors
 ##
 
 # For unpacking pixels from image buffers more easily
@@ -527,6 +527,31 @@
   [r:int g:int b:int a:int] -> uint32_t
   (return (+ (cast uint32_t r) (<< (cast uint32_t g) 8) (<< (cast uint32_t b) 16) (<< (cast uint32_t a) 24))))
 
+# Better blending
+(typedef ColorHDR
+  (named-struct ColorHDR
+    r float
+    g float
+    b float
+    a float))
+
+(function colorsplit-hdr :static :inline
+  [color:uint32_t] -> ColorHDR
+  (return
+    (named-struct ColorHDR
+      r (/ (cast float (band color 0xFF)) 255)
+      g (/ (cast float (band (>> color 8) 0xFF)) 255)
+      b (/ (cast float (band (>> color 16) 0xFF)) 255)
+      a (/ (cast float (band (>> color 24) 0xFF)) 255))))
+
+(function hdr-to-uint :static :inline
+  [color:ColorHDR] -> uint32_t
+  (return
+    (+ (cast uint32_t (* 255 color.r))
+       (<< (cast uint32_t (* 255 color.g)) 8)
+       (<< (cast uint32_t (* 255 color.b)) 16)
+       (<< (cast uint32_t (* 255 color.a)) 24))))
+
 (def- colors
   {:red 0xFF0000FF
    :green 0xFF00FF00
@@ -553,13 +578,33 @@
                        (cast int (* 0xFF b))
                        (cast int (* 0xFF a)))))
 
-  (cfunction rgb-pre-mul
-    "Make an RRB color constants from components and premultiply the alpha"
+  (cfunction srgb
+    "Make an sRGB color constant from components. Each component is a number from 0 to 1.
+    A gamma of 2.2 is applied to each RGB component."
     [r:double g:double b:double &opt a:double=1.0] -> uint32_t
-    (return (colorjoin (cast int (* 0xFF r a))
-                       (cast int (* 0xFF g a))
-                       (cast int (* 0xFF b a))
-                       (cast int (* 0xFF a))))))
+    (return (rgb (pow r 2.2) (pow g 2.2) (pow b 2.2) a)))
+
+  (cfunction as-rgb
+    "Extract a 4 vector from a color"
+    [color:uint32_t] -> JanetTuple
+    (def hdr:ColorHDR (colorsplit-hdr color))
+    (def tup:*Janet (janet-tuple-begin 4))
+    (set (aref tup 0) (janet-wrap-number hdr.r))
+    (set (aref tup 1) (janet-wrap-number hdr.g))
+    (set (aref tup 2) (janet-wrap-number hdr.b))
+    (set (aref tup 3) (janet-wrap-number hdr.a))
+    (return (janet-tuple-end tup)))
+
+  (cfunction as-srgb
+    "Extract a 4 vector from a color. Interprets 8 bit color components for RGB as having a gamma of 2.2."
+    [color:uint32_t] -> JanetTuple
+    (def hdr:ColorHDR (colorsplit-hdr color))
+    (def tup:*Janet (janet-tuple-begin 4))
+    (set (aref tup 0) (janet-wrap-number (pow hdr.r (/ 1.0 2.2))))
+    (set (aref tup 1) (janet-wrap-number (pow hdr.g (/ 1.0 2.2))))
+    (set (aref tup 2) (janet-wrap-number (pow hdr.b (/ 1.0 2.2))))
+    (set (aref tup 3) (janet-wrap-number hdr.a))
+    (return (janet-tuple-end tup))))
 
 ###
 ### Blending modes
@@ -573,6 +618,20 @@
 (comp-unless (dyn :shader-compile)
 
   # TODO - be less conservative with clampz
+
+  (function color-lerp :static :inline
+    ```
+    Blend between two colors
+    ```
+    [a:uint32_t b:uint32_t t:float] -> uint32_t
+    (def A:ColorHDR (colorsplit-hdr a))
+    (def B:ColorHDR (colorsplit-hdr b))
+    (var C:ColorHDR)
+    (set C.r (lerp A.r B.r t))
+    (set C.g (lerp A.g B.g t))
+    (set C.b (lerp A.b B.b t))
+    (set C.a (lerp A.a B.a t))
+    (return (hdr-to-uint C)))
 
   (function blend-over :static :inline
     ```
@@ -635,6 +694,50 @@
     (def g:int (clampz (/ (+ (* s.g 0xFF) (* d.g ainv)) 0xFF) 0 0xFF))
     (def b:int (clampz (/ (+ (* s.b 0xFF) (* d.b ainv)) 0xFF) 0 0xFF))
     (return (colorjoin r g b a)))
+
+  (function blend-under-premul :static :inline
+    ```
+    Blend under with premultiplied alpha (normal alpha compositing, like a painter). Invert src and dest from blend-premul
+    final.A   = dest.A + src.A * (1 - dest.A)
+    final.RGB = dest.RGB + (src.RGB * (1 - dest.A))
+    ```
+    [dest:uint32_t src:uint32_t] -> uint32_t
+    (return (blend-premul src dest)))
+
+  (cfunction premultiply-alpha
+    ```
+    Modify an image my multiplying red, green, and blue pixel channels by the alpha channel.
+    By default, images are loaded with non-premultiplied alpha and not assumed to have any particular color-space.
+    ```
+    [img:*Image] -> *Image
+    (if (not= 4 img->channels) (janet-panic "cannot premultiply alpha without an alpha channel"))
+    (for [(var y:int 0) (< y img->height) (++ y)]
+      (for [(var x:int 0) (< x img->width) (++ x)]
+        (def color:Color (colorsplit (image-get-pixel img x y)))
+        (set color.r (/ (* color.r color.a) 255))
+        (set color.g (/ (* color.g color.a) 255))
+        (set color.b (/ (* color.b color.a) 255))
+        (def c:uint32_t (colorjoin color.r color.g color.b color.a))
+        (image-set-pixel img x y c)))
+    (return img))
+
+  (cfunction apply-gamma
+    ```
+    Apply a gamma curve to the the color channels of an image (not including the alpha channel).
+    For example, to convert linear colors to sRGB, apply a gamma of 2.2.
+    Note that channels only have 8 bits of precision, so steep gammas will lose information.
+    ```
+    [img:*Image gamma:double] -> *Image
+    (polymorph img->channels [1 2 3 4]
+      (for [(var y:int 0) (< y img->height) (++ y)]
+        (for [(var x:int 0) (< x img->width) (++ x)]
+          (def color:Color (colorsplit (image-get-pixel img x y)))
+          (set color.r (clampz (cast int (* 255 (pow (/ (cast float color.r) 255) gamma))) 0 255))
+          (set color.g (clampz (cast int (* 255 (pow (/ (cast float color.g) 255) gamma))) 0 255))
+          (set color.b (clampz (cast int (* 255 (pow (/ (cast float color.b) 255) gamma))) 0 255))
+          (def c:uint32_t (colorjoin color.r color.g color.b color.a))
+          (image-set-pixel img x y c))))
+    (return img))
 
   # Blend operators
   (each [name op] [['add '+] ['sub '-] ['lighten 'max2z] ['darken 'min2z]]
@@ -744,7 +847,7 @@
     (def ymax:int (? (< yoverflow 0) src->height (- src->height yoverflow)))
     (polymorph src->channels [1 2 3 4]
       # TODO - automatically add all blend modes here if we add more
-      (polymorph-cond blender [blend-add blend-sub blend-over blend-under blend-premul blend-lighten blend-darken]
+      (polymorph-cond blender [blend-add blend-sub blend-over blend-under blend-premul blend-under-premul blend-lighten blend-darken]
         (for [(var y:int ymin) (< y ymax) (++ y)]
           (for [(var x:int xmin) (< x xmax) (++ x)]
             (def src-color:uint32_t (image-get-pixel src x y))
