@@ -9,8 +9,8 @@
 ### libraries like plPlot may be more suitable. However, out-of-the-box chart generation with minimal
 ### dependencies is very useful to have.
 ###
-### Data is passed to most charts as a "data-frame", which is a table mapping string column names
-### to arrays of data points.
+### Data is passed to most charts as a "data-frame", which is a table mapping keyword (or any Janet value) column names
+### to arrays of data points, usually numbers.
 ###
 ### Data frame example:
 ###
@@ -18,24 +18,32 @@
 ###  :temperature-1 [75.1 75.2 75.4 75.5 75.5 75.4]
 ###  :temperature-2 [55.1 55.4 55.7 60.0 60.4 60.9]}
 ###
-
-### TODO
+### By default, most charts will not do any anti-aliasing with the default styles and fonts. However, anti-aliased TTF
+### fonts are supported in any place where we accept a font, and all charts that benefit from it support super-sample
+### anti-aliasing for chart graphics. This allows for both "pixel-art" style charts for low resolution bit maps as well
+### as publication quality charts ready for high-DPI screens. Care is taken to avoid anti-aliasing when approriate by
+### using pixel boundaries as edges.
+###
+### Features!
+###
 ### [x] - horizontal legend should still be able to wrap vertically if too wide.
 ### [x] - LABEL YOUR AXES!
 ### [x] - wrap colors, padding, font, etc. into some kind of styling table to pass around consistently
 ### [x] - stippled grid lines
 ### [x] - bar chart
 ### [x] - area chart
-### [ ] - horizontal bar charts
+### [x] - horizontal bar charts
 ### [ ] - multi-bar charts
 ### [ ] - flame graph
-### [ ] - packing chart
+### [ ] - packing chart (alternative to pie-charts)
 ### [x] - heat map
 ### [ ] - error bars on line chart
 ### [ ] - fill between chart
+### [ ] - attributed text for captions and annotations
 ### [x] - handle nils in y-columns for sparse data
 ### [x] - easier custom chart annotations in the metric space (horizontal lines, vertical lines, etc.)
 ### [ ] - captions and sub-titles
+### [ ] - labeling data points
 
 (import spork/gfx2d :as g)
 
@@ -150,7 +158,6 @@
   Use this information for calculating render transform. Should handle non-existant columns."
   [data x-column y-columns
    &opt
-   width height min-spacing
    override-min-x override-max-x
    override-min-y override-max-y]
 
@@ -159,47 +166,24 @@
     (break [override-min-x override-max-x override-min-y override-max-y]))
 
   # Calculate precise bounds for all x and y values
+  (var min-x math/inf)
+  (var max-x math/-inf)
+  (each c (if (indexed? x-column) x-column [x-column])
+    (set min-x (min min-x (extreme < (filter identity (get data c [0])))))
+    (set max-x (max max-x (extreme > (filter identity (get data c [1]))))))
   (var min-y math/inf)
   (var max-y math/-inf)
-  (var min-x (or (extreme < (filter identity (get data x-column))) 0))
-  (var max-x (or (extreme > (filter identity (get data x-column))) 1))
-  (each c y-columns
-    (set min-y (min min-y (extreme < (filter identity (get data c [math/inf])))))
-    (set max-y (max max-y (extreme > (filter identity (get data c [math/-inf]))))))
-
-  # Now possibly expand bounds for nice axis ticks in the same way as `guess-axis-ticks`.
-  # e.g. [1-99] -> [0-100]
-  # Guess delta - making some assumptions is ok since we don't know exact measurements until axes layout and this is just to auto-fit.
-  # Better to over-estimate deltas (metric tick spacing) than under-estimate here.
-  # Full control is still available to the library user via x-min, x-max, y-min, and y-max.
-  (def max-x-ticks (max 1 (math/floor (/ width min-spacing))))
-  (def max-y-ticks (max 1 (math/floor (/ height min-spacing))))
-  (def x-delta (/ (- max-x min-x) max-x-ticks))
-  (def y-delta (/ (- max-y min-y) max-y-ticks))
-  (def fudge-factor 1)
-
-  # If minimums are a little over a nice number, set them to the nice number
-  (def fudge-min-x (floorn x-delta min-x))
-  (def fudge-min-y (floorn y-delta min-y))
-  (if (< (- min-x fudge-min-x) (* fudge-factor x-delta))
-    (set min-x fudge-min-x))
-  (if (< (- min-y fudge-min-y) (* fudge-factor y-delta))
-    (set min-y fudge-min-y))
-
-  # If the maximums are a little under a nice number, set them to the nice number
-  (def fudge-max-x (ceiln x-delta max-x))
-  (def fudge-max-y (ceiln y-delta max-y))
-  (if (< (- fudge-max-x max-x) (* fudge-factor x-delta))
-    (set max-x fudge-max-x))
-  (if (< (- fudge-max-y max-y) (* fudge-factor y-delta))
-    (set max-y fudge-max-y))
+  (each c (if (indexed? y-columns) y-columns [y-columns])
+    (set min-y (min min-y (extreme < (filter identity (get data c [0])))))
+    (set max-y (max max-y (extreme > (filter identity (get data c [1]))))))
 
   [(or override-min-x min-x) (or override-max-x max-x)
    (or override-min-y min-y) (or override-max-y max-y)])
 
 (defn- guess-axis-ticks
   "Given a set of numeric values, generate a reasonable array of tick marks given a minimum spacing.
-  Biases the tick spacing to a power of 10 (or by 5s) for nicer charts by default"
+  Biases the tick spacing to a power of 10 (or by 5s) for nicer charts by default. We need to know the labels and font
+  used to draw the tick marks to avoid text overlapping itself. This is where the majority of the complexity comes from."
   [minimum maximum pixel-span min-spacing vertical font prefix suffix min-delta &opt force-formatter no-retry] # TODO - too many unnamed arguments
   (default suffix "")
   (default prefix "")
@@ -270,7 +254,8 @@
   (setdyn *background-color* g/black)
   (setdyn *grid-color* (g/rgb 0.3 0.3 0.3))
   (setdyn *stroke-color* g/white)
-  (setdyn *text-color* g/white))
+  (setdyn *text-color* g/white)
+  nil)
 
 (defn light-mode
   ```
@@ -280,24 +265,30 @@
   (setdyn *background-color* g/white)
   (setdyn *grid-color* (g/rgb 0.8 0.8 0.8))
   (setdyn *stroke-color* g/black)
-  (setdyn *text-color* g/black))
+  (setdyn *text-color* g/black)
+  nil)
 
-(defn color-lerp
+(defn- color-lerp-internal
   [a b t]
-  "Linearly interpolate between 2 colors in RGB space. Colors are srgb encoded as 32 bit unsigned integers."
-  (def [ar ag ab aa] (g/as-srgb a))
-  (def [br bg bb ba] (g/as-srgb b))
+  (def [ar ag ab aa] a)
+  (def [br bg bb ba] b)
   (g/srgb
     (lerp ar br t)
     (lerp ag bg t)
     (lerp ab bb t)
     (lerp aa ba t)))
 
+(defn color-lerp
+  [a b t]
+  "Linearly interpolate between 2 colors in RGB space. Colors are srgb encoded as 32 bit unsigned integers."
+  (color-lerp-internal (g/as-srgb a) (g/as-srgb b) t))
+
 (defn make-color-map
   "Create a function that linearly interpolates between colors for colormapping."
   [& colors]
   (def n-colors (length colors))
   (def n-1-colors (- n-colors 1))
+  (def srgb-colors (map g/as-srgb colors))
   (fn :interp
     [t]
     (def t :shadow (clamp t 0 1))
@@ -308,7 +299,8 @@
     (def t-at-b (/ b-index n-1-colors))
     (def ab-interval (- t-at-b t-at-a))
     (def u (clamp (/ (- t t-at-a) ab-interval) 0 1))
-    (color-lerp (in colors b-index) (in colors a-index) u)))
+    # Sampling should not allocate.
+    (color-lerp-internal (in srgb-colors b-index) (in srgb-colors a-index) u)))
 
 (defn invert-color-map
   "Create an inverted color-map from an existing color map."
@@ -532,6 +524,8 @@
   * :y-label - optional label for the y axis
   * :padding - the number of pixels to leave around all drawn content
   * :inner-padding - how many pixels to add between the axes frame and the internal graphing area. Defaults to 8.
+  * :inner-padding-x - inner-padding for the x-axis only.
+  * :inner-padding-y - inner-padding for the y-axis only.
   * :font - the font to use for axis text
   * :{x,y}-{min,max} - The bounds for coordinate system to draw
   * :grid - Style for drawing grid-lines. Can be nil (none), :none, :solid, or :stipple
@@ -541,13 +535,19 @@
   * :y-prefix - if format-y not provided, allows easily adding a string prefix to y axis tick mark labels
   * :x-suffix - if format-x not provided, allows easily adding a string suffix to x axis tick mark labels
   * :y-suffix - if format-y not provided, allows easily adding a string suffix to y axis tick mark labels
-  * :x-ticks - Allow setting specific tick marks to be used marking the x axis rather than making a guess.
+  * :x-ticks - An array of x coordinates used marking the x axis rather than making a guess. These will be labeled.
+  * :y-ticks - An array of y coordinates used marking the x axis rather than making a guess. These will be labeled.
+  * :x-grid-ticks - An array of x coordinates that are used for drawing a grid. Can be combined with x-ticks for separate labels and grid-line locations.
+  * :y-grid-ticks - An array of y coordinates that are used for drawing a grid. Can be combined with y-ticks for separate labels and grid-line locations.
   * :x-minor-ticks - How many minor tick marks, if any, to place between major tick marks on the x axis
   * :y-minor-ticks - How many minor tick marks, if any, to place between major tick marks on the y axis
   * :x-labels-vertical - Turn x labels vertical so more can fit on the axis
   * :min-x-spacing - When guessing x ticks, allow setting a lower limit to the metric spacing between ticks
   * :min-y-spacing - When guessing y ticks, allow setting a lower limit to the metric spacing between ticks
   * :tick-length - how many pixels long to make major tick marks (minor tick marks are 1/2 major tick marks)
+  * :transpose - Consider the x axis to be the vertical axis instead of the horizontal axis
+  * :grid-between-x - Put grid-lines between X-axis labels on the x-axis instead of on them.
+  * :grid-between-y - Put grid-lines between X-axis labels on the y-axis instead of on them.
 
   Returns a 4-tuple [view:gfx2d/Image to-pixel-space:fn to-metric-space:fn outer-canvas:gfx2d/Image]
 
@@ -557,12 +557,14 @@
   * `outer-canvas` is the input canvas or newly create enclosing image for the entire figure.
   ```
   [&named canvas width height
-   padding inner-padding font
+   padding inner-padding inner-padding-x inner-padding-y font
    x-min x-max y-min y-max min-x-spacing min-y-spacing
    grid format-x format-y
    x-label y-label tick-length
    x-suffix x-prefix y-suffix y-prefix
-   x-ticks x-minor-ticks y-minor-ticks x-labels-vertical]
+   x-ticks y-ticks x-grid-ticks y-grid-ticks
+   grid-between-x grid-between-y
+   x-minor-ticks y-minor-ticks x-labels-vertical transpose]
 
   (def [canvas width height] :shadow (canvas-and-dimensions canvas width height))
   (default padding (dyn *padding* default-padding))
@@ -575,7 +577,7 @@
   (assert y-max)
 
   # Check enums
-  (enum grid :none :solid :stipple)
+  (enum grid :none :solid :stipple :fine-stipple)
 
   (def {:width width :height height} (g/unpack canvas))
   (assert (pos? width))
@@ -589,16 +591,19 @@
   (assert (pos? orig-dy))
   (def font-height (let [[_ h] (text-measure "Mg" font 1)] h))
   (default inner-padding 8)
+  (default inner-padding-x inner-padding)
+  (default inner-padding-y inner-padding)
   (def font-half-height (div font-height 2))
   (default tick-length (div font-height 3))
   (def has-grid (not= grid :none))
-  (def stipple-cycle (if (= grid :stipple) 8 0))
-  (def stipple-on 4)
+  (def has-ticks (not has-grid))
+  (def stipple-cycle (case grid :stipple 8 :fine-stipple 2 0))
+  (def stipple-on (case grid :stipple 4 1))
   (def tick-height (if has-grid 10 (+ tick-length 3)))
   (def tick-trim (if has-grid 0 (- tick-height tick-length)))
 
   # Initial guess for x label width
-  (def [_xticks _xformat x-labels-width x-labels-height]
+  (def [first-guess-xticks _xformat x-labels-width x-labels-height]
     (if x-ticks
       (do
         (def fmt (if format-x format-x string))
@@ -623,12 +628,19 @@
 
   # Guess y axis ticks - used to calculate left and right padding
   (def [yticks yformat y-axis-tick-label-width]
-    (guess-axis-ticks y-min y-max (- height top-padding bottom-padding) 20 true font y-prefix y-suffix min-y-spacing format-y))
+    (if y-ticks
+      (do
+        (def fmt (if format-y format-y string))
+        (var maxw 0)
+        (each yt y-ticks
+          (def [w _h] (text-measure (fmt yt) font 1))
+          (set maxw (max maxw w)))
+        [y-ticks fmt maxw maxw])
+      (guess-axis-ticks y-min y-max (- height top-padding bottom-padding) 20 true font y-prefix y-suffix min-y-spacing format-y)))
 
   # Calculate left and right padding once y-axis is guessed
   (def outer-left-padding (+ padding y-axis-tick-label-width (if y-label (+ padding font-height) 0)))
   (def outer-right-padding outer-left-padding) # make it symmetrical, looks much nicer
-  #(def outer-right-padding (+ 2 padding)) # fills the space better - add centering option?
   (def left-padding (+ outer-left-padding tick-height))
   (def right-padding outer-right-padding)
 
@@ -637,31 +649,81 @@
     (def [w _h] (text-measure y-label font 1))
     (text-draw canvas padding (div (+ height w top-padding (- bottom-padding)) 2) y-label line-color font 1 1))
 
+  # Add buffers for min/max with grid-between-{x,y}.
+  (def x-bound-pad # in pixel space
+    (if grid-between-x
+      (let [xt (or x-ticks [0])
+            len (max 1 (length xt))]
+        (/ (- (max-of xt) (min-of xt)) (* 2 len)))
+      0))
+  (def orig-dx :shadow (+ orig-dx x-bound-pad x-bound-pad))
+  (def x-min :shadow (- x-min x-bound-pad))
+  (def y-bound-pad # in pixel space
+    (if grid-between-y
+      (let [yt (or y-ticks [0])
+            len (max 1 (length yt))]
+        (/ (- (max-of yt) (min-of yt)) (* 2 len)))
+      0))
+  (def orig-dy :shadow (+ orig-dy y-bound-pad y-bound-pad))
+  (def y-min :shadow (- y-min y-bound-pad))
+
   # Closure to convert metric space to pixel space - only can be done after full padding calculations
-  (def scale-x (/ (- width left-padding right-padding inner-padding inner-padding) orig-dx))
-  (def scale-y (- (/ (- height top-padding bottom-padding inner-padding inner-padding) orig-dy)))
-  (def offset-x (- left-padding (- inner-padding) (* scale-x x-min)))
-  (def offset-y (- height bottom-padding inner-padding (* scale-y y-min)))
+  (def scale-x (/ (- width left-padding right-padding inner-padding-x inner-padding-x) orig-dx))
+  (def scale-y (- (/ (- height top-padding bottom-padding inner-padding-y inner-padding-y) orig-dy)))
+  (def offset-x (- left-padding (- inner-padding-x) (* scale-x x-min)))
+  (def offset-y (- height bottom-padding inner-padding-y (* scale-y y-min)))
   (defn convert
     [metric-x metric-y]
     [(+ offset-x (* scale-x metric-x))
      (+ offset-y (* scale-y metric-y))])
 
-  # TODO - replace tick mark draw calls to g/plot with g/fill-rect to allow for thicker ticks
+  # Create a cropped view inside our "Frame" that can then be used for rendering charts
+  # Use this view when drawing gridlines inside charts to match rounding errors when rendering charts.
+  (def frame-width (- width left-padding right-padding 1))
+  (def frame-height (- height top-padding bottom-padding 1))
+  (def view (g/viewport canvas
+                        (+ 1 left-padding) (+ 1 top-padding)
+                        frame-width frame-height))
+  (def frame-scale-x (/ (- frame-width 1 inner-padding-x inner-padding-x) orig-dx))
+  (def frame-scale-y (- (/ (- frame-height 1 inner-padding-y inner-padding-y) orig-dy)))
+  (def frame-offset-x (- inner-padding-x (* frame-scale-x x-min)))
+  (def frame-offset-y (- frame-height 1 inner-padding-y (* frame-scale-y y-min)))
+  (defn view-convert
+    [metric-x metric-y]
+    [(+ frame-offset-x (* frame-scale-x metric-x))
+     (+ frame-offset-y (* frame-scale-y metric-y))])
+  (defn view-unconvert
+    [pixel-x pixel-y]
+    [(/ (- pixel-x frame-offset-x) frame-scale-x)
+     (/ (- pixel-y frame-offset-y) frame-scale-y)])
 
-  # Draw Y axis
+  # Draw Y-axis labsl
   (assert yticks "unable to generate y ticks. Make your chart bigger?")
   (each metric-y yticks
     (def [_ pixel-y] (convert 0 metric-y))
     (def rounded-pixel-y (math/round pixel-y))
     (def text (yformat metric-y))
     (def [text-width] (text-measure text font 1))
-    (text-draw canvas (- outer-left-padding text-width) (- rounded-pixel-y font-half-height) text line-color font 1)
-    (if has-grid
-      (g/plot canvas left-padding rounded-pixel-y (- width right-padding) rounded-pixel-y grid-color stipple-cycle stipple-on)
-      (g/plot canvas (+ tick-trim outer-left-padding) rounded-pixel-y (+ outer-left-padding tick-height) rounded-pixel-y grid-color)))
+    (text-draw canvas (- outer-left-padding text-width) (- rounded-pixel-y font-half-height) text line-color font 1))
 
-  # Draw X axis - allow manual override for x tick marks
+  # Draw Y-axis grid lines and/or tick marks
+  (default y-grid-ticks
+    (if grid-between-y
+      (seq [i :range [0 (dec (length yticks))]]
+        (mean (slice yticks i (+ i 2))))
+      yticks))
+  (when has-ticks # in enclosing canvas
+    (each metric-y y-grid-ticks
+      (def [_ pixel-y] (convert 0 metric-y))
+      (def rounded-pixel-y (math/round pixel-y))
+      (g/plot canvas (+ tick-trim outer-left-padding) rounded-pixel-y (+ outer-left-padding tick-height) rounded-pixel-y grid-color)))
+  (when has-grid # in chart view
+    (each metric-y y-grid-ticks
+      (def [_ pixel-y] (view-convert 0 metric-y))
+      (def rounded-pixel-y (math/round pixel-y))
+      (g/plot view 0 rounded-pixel-y frame-width rounded-pixel-y grid-color stipple-cycle stipple-on)))
+
+  # Draw horizontal axis - allow manual override for x tick marks
   (def [xticks xformat]
     (if x-ticks [x-ticks (if format-x format-x string)]
       (guess-axis-ticks x-min x-max (- width left-padding right-padding) 20 x-labels-vertical font x-prefix x-suffix min-x-spacing format-x)))
@@ -673,18 +735,32 @@
     (def [text-width text-height] (text-measure text font 1))
     (if x-labels-vertical
       (text-draw canvas (- rounded-pixel-x (* text-height 0.5)) (- height outer-bottom-padding (- text-width)) text line-color font 1 1)
-      (text-draw canvas (- rounded-pixel-x (* text-width 0.5)) (- height outer-bottom-padding) text line-color font 1))
-    (if has-grid
-      (g/plot canvas rounded-pixel-x top-padding rounded-pixel-x (- height bottom-padding) grid-color stipple-cycle stipple-on)
-      (g/plot canvas rounded-pixel-x (- height outer-bottom-padding tick-trim) rounded-pixel-x (- height outer-bottom-padding tick-height) grid-color)))
+      (text-draw canvas (- rounded-pixel-x (* text-width 0.5)) (- height outer-bottom-padding) text line-color font 1)))
 
-  # Draw minor x tick marks
-  (when (and x-minor-ticks (< 1 (length xticks)))
-    (def len (length xticks))
-    (def dx-first (- (in xticks 1) (in xticks 0)))
-    (def dx-last (- (in xticks (- len 1)) (in xticks (- len 2))))
+  # Draw x-axis grid ticks or grid lines
+  (default x-grid-ticks
+    (if grid-between-x
+      (seq [i :range [0 (dec (length xticks))]]
+        (mean (slice xticks i (+ i 2))))
+      xticks))
+  (when has-ticks
+    (each metric-x x-grid-ticks
+      (def [pixel-x _] (convert metric-x 0))
+      (def rounded-pixel-x (math/round pixel-x))
+      (g/plot canvas rounded-pixel-x (- height outer-bottom-padding tick-trim) rounded-pixel-x (- height outer-bottom-padding tick-height) grid-color)))
+  (when has-grid
+    (each metric-x x-grid-ticks
+      (def [pixel-x _] (view-convert metric-x 0))
+      (def rounded-pixel-x (math/round pixel-x))
+      (g/plot view rounded-pixel-x 0 rounded-pixel-x frame-height grid-color stipple-cycle stipple-on)))
+
+  # Draw minor horizontal axis tick marks
+  (when (and x-minor-ticks (< 1 (length x-grid-ticks)))
+    (def len (length x-grid-ticks))
+    (def dx-first (- (in x-grid-ticks 1) (in x-grid-ticks 0)))
+    (def dx-last (- (in x-grid-ticks (- len 1)) (in x-grid-ticks (- len 2))))
     # we must draw minor ticks before and after the first and last major ticks until the edge of the axis
-    (def padded-ticks [(- (in xticks 0) dx-first) ;xticks (+ (in xticks (- len 1)) dx-last)])
+    (def padded-ticks [(- (in x-grid-ticks 0) dx-first) ;x-grid-ticks (+ (in x-grid-ticks (- len 1)) dx-last)])
     (loop [j :range [1 (length padded-ticks)]
            :let [i (- j 1)
                  t0x (in padded-ticks i)
@@ -695,13 +771,13 @@
            :when (and (> x left-padding) (< x (- width right-padding)))]
       (g/plot canvas x (- height outer-bottom-padding tick-height) x (- height outer-bottom-padding (div tick-height 2)) grid-color)))
 
-  # Draw minor y tick marks
-  (when (and y-minor-ticks (< 1 (length yticks)))
-    (def len (length yticks))
-    (def dy-first (- (in yticks 1) (in yticks 0)))
-    (def dy-last (- (in yticks (- len 1)) (in yticks (- len 2))))
+  # Draw minor vertical axis tick marks
+  (when (and y-minor-ticks (< 1 (length y-grid-ticks)))
+    (def len (length y-grid-ticks))
+    (def dy-first (- (in y-grid-ticks 1) (in y-grid-ticks 0)))
+    (def dy-last (- (in y-grid-ticks (- len 1)) (in y-grid-ticks (- len 2))))
     # we must draw minor ticks before and after the first and last major ticks until the edge of the axis
-    (def padded-ticks [(- (in yticks 0) dy-first) ;yticks (+ (in yticks (- len 1)) dy-last)])
+    (def padded-ticks [(- (in y-grid-ticks 0) dy-first) ;y-grid-ticks (+ (in y-grid-ticks (- len 1)) dy-last)])
     (loop [j :range [1 (length padded-ticks)]
            :let [i (- j 1)
                  t0y (in padded-ticks i)
@@ -715,26 +791,10 @@
   # Draw frame
   (draw-frame canvas left-padding top-padding (- width right-padding) (- height bottom-padding) grid-color 2)
 
-  # Create a cropped view inside our "Frame" that can then be used for rendering charts
-  (def frame-width (- width left-padding right-padding))
-  (def frame-height (- height top-padding bottom-padding))
-  (def view (g/viewport canvas
-                        (+ 1 left-padding) (+ 1 top-padding)
-                        (- frame-width 1) (- frame-height 1)))
-  (def frame-scale-x (/ (- frame-width inner-padding inner-padding) orig-dx))
-  (def frame-scale-y (- (/ (- frame-height inner-padding inner-padding) orig-dy)))
-  (def frame-offset-x (- inner-padding (* frame-scale-x x-min)))
-  (def frame-offset-y (- frame-height -1 inner-padding (* frame-scale-y y-min)))
-  (defn view-convert
-    [metric-x metric-y]
-    [(+ frame-offset-x (* frame-scale-x metric-x))
-     (+ frame-offset-y (* frame-scale-y metric-y))])
-  (defn view-unconvert
-    [pixel-x pixel-y]
-    [(/ (- pixel-x frame-offset-x) frame-scale-x)
-     (/ (- pixel-y frame-offset-y) frame-scale-y)])
-
-  [view view-convert view-unconvert canvas])
+  [view
+   (if transpose (fn :convert [x y] (view-convert y x)) view-convert)
+   (if transpose (fn :unconvert [x y] (view-unconvert y x)) view-unconvert)
+   canvas])
 
 ###
 ### Line Graphs
@@ -760,6 +820,7 @@
   * :bar-padding - space between bars in bar-charts
   * :stroke-thickness - thickness in pixels of the stroke of the graph when :line-type = :stroke
   * :x-colors - for bar and scatter plots, optionally set per-point/per-bar colors with an function (f x y index) called on each point.
+  * :transpose - When transpose is enabled, draw bar and area charts from the y-axis instead of the x-axis (make horizontal bar charts). Should be used with a transposed axes.
 
   Returns the modified canvas image.
   ```
@@ -777,14 +838,15 @@
    bar-padding
    stroke-thickness
    super-sample
-   color-map]
+   color-map
+   transpose]
 
   (def [canvas canvas-width canvas-height] :shadow (canvas-and-dimensions canvas width height))
   (default to-pixel-space (fn :convert [x y] [x y]))
   (default color-map color-hash)
   (default line-style-per-column {})
   (default line-style :plot)
-  (default bar-padding 4)
+  (default bar-padding 5)
   (default point-radius 3)
   (default stroke-thickness 1.5)
   (default super-sample 1)
@@ -792,8 +854,9 @@
 
   # Super sampling!
   # Super sampling does not work well with pixel-based line styles, like :plot, :stipple
-  # Intended for use with :stroke and :bar.
+  # Intended for use with :stroke (and :bar, although usually not needed/wanted).
   (when (> super-sample 1)
+    # TODO - support super sampling of very large images by breaking into tiles and redrawing multiple times. Yes, this would be slow.
     (def new-canvas (g/blank (* super-sample canvas-width) (* super-sample canvas-height)))
     (def temp-canvas (g/blank canvas-width canvas-height))
     (plot-line-graph :canvas new-canvas
@@ -808,7 +871,8 @@
                      :stroke-thickness (* super-sample stroke-thickness)
                      :point-radius (* super-sample point-radius)
                      :line-style-per-column line-style-per-column
-                     :line-style line-style)
+                     :line-style line-style
+                     :transpose transpose)
     # The resize + blend must match, as well as the destination pixels!
     # After resize, alpha is pre-multiplied
     (g/resize-into temp-canvas new-canvas true)
@@ -821,25 +885,29 @@
   # Draw graph
   (def xs (get data x-column))
   (assert (indexed? xs))
-  (each ycol y-columns
+  (eachp [series-index ycol] y-columns
     (def graph-color (cmap ycol))
     (default x-colors (fn :default-x-colors [&] graph-color))
     (def ys (get data ycol))
 
     # Collect points - handle missing ys
+    # Conversion to integers should be done with math/round later if needed, not math/floor!
     (def pts @[])
+    (def metric-pts @[])
     (for i 0 (length xs)
       (def x (get xs i))
       (when x
         (def y (get ys i))
         (when y
+          (array/push metric-pts x y)
           (def [x1 y1] (to-pixel-space x y))
-          (array/push pts (math/round x1) (math/round y1)))))
+          (array/push pts x1 y1))))
 
     # Plot lines between points
     (def line-style2 (get line-style-per-column ycol line-style))
-    (enum line-style2 :plot :stipple :stroke :bar :none :area)
-    (case line-style2
+    (enum line-style2 :plot :stipple :fine-stipple :stroke :bar :multi-bar :none :area)
+    (def multi-bar (= line-style2 :multi-bar)) # multi-bar and bar share most of the same code
+    (case (if multi-bar :bar line-style2)
 
       :stipple
       (do
@@ -848,6 +916,11 @@
           (+= (up-pts i) 1))
         (g/plot-path canvas up-pts graph-color 8 5)
         (g/plot-path canvas pts graph-color 8 5))
+
+      :fine-stipple
+      (do
+        (def up-pts (array/slice pts))
+        (g/plot-path canvas pts graph-color 2 1))
 
       :plot
       (do
@@ -863,33 +936,61 @@
 
       :area
       (do
-        (def min-x (first pts))
-        (def max-x (get pts (- (length pts) 2)))
-        (def bottom-y 10000)
-        (g/fill-path canvas [;pts max-x bottom-y min-x bottom-y] graph-color))
+        (if transpose
+          (do
+            (def min-y (get pts 1))
+            (def max-y (last pts))
+            (def left-x -1)
+            (g/fill-path canvas [;pts left-x max-y left-x min-y] graph-color))
+          (do
+            (def min-x (first pts))
+            (def max-x (get pts (- (length pts) 2)))
+            (def bottom-y (inc canvas-height))
+            (g/fill-path canvas [;pts max-x bottom-y min-x bottom-y] graph-color))))
 
       :bar
       (do
-        (def [base-x base-y] (to-pixel-space 0 0))
-        (var last-right nil)
+        (def [base-x base-y] (map math/round (to-pixel-space 0 0)))
+        (def total-dx (math/abs (- (first pts) (get pts (- (length pts) 2)))))
+        (def total-dy (math/abs (- (get pts 1) (last pts))))
+        (def bar-spacing-x (/ total-dx (- (length pts) 2) 0.5))
+        (def bar-spacing-y (/ total-dy (- (length pts) 2) 0.5))
+        (def bar-width-x (- bar-spacing-x bar-padding)) # normal bar-chart
+        (def bar-width-y (- bar-spacing-y bar-padding)) # transposed bar-chart
         (loop [i :range [0 (length pts) 2]]
           (def j (div i 2))
-          (def is-first (= 0 i))
-          (def is-last (= i (- (length pts) 2)))
           (def x (get pts i))
           (def y (get pts (+ 1 i)))
+          (def xm (get metric-pts i))
+          (def ym (get metric-pts (+ 1 i)))
+          (def xr (math/round x))
+          (def yr (math/round y))
           (def color (x-colors (get xs j) (get ys j) j))
-          (def x-next (if-not is-last (get pts (+ i 2))))
-          (def x-prev (if-not is-first (get pts (- i 2))))
-          # First and last bars extrapolate bar width
-          (def x-next1 (if is-last (+ x x (- x-prev)) x-next))
-          (def x-prev1 (if is-first (+ x x (- x-next)) x-prev))
-          # Prefer to use `last-right` to keep pixel padding consistent. Otherwise, the bars look a little off due to rounding errors.
-          (def x-left (if last-right (+ last-right bar-padding) (math/ceil (mean [x x-prev1]))))
-          (def x-right (math/floor (mean [x x-next1])))
-          (def width (- x-right x-left bar-padding))
-          (set last-right (+ x-left width))
-          (g/fill-rect canvas x-left base-y width (- y base-y) color))))
+          # Find the gridlines between bars precisely for nice spacing.
+          (def [x-pixel-gridline-after y-pixel-gridline-after]
+            (if-let [xm-next (get metric-pts (+ i 2))]
+              (to-pixel-space (mean [xm xm-next]) 0)
+              [(+ x (/ bar-spacing-x 2)) (- y (/ bar-spacing-y 2))]))
+          (def [x-pixel-gridline-before y-pixel-gridline-before]
+            (if-let [xm-prev (get metric-pts (- i 2))]
+              (to-pixel-space (mean [xm xm-prev]) 0)
+              [(- x (/ bar-spacing-x 2)) (+ y (/ bar-spacing-y 2))]))
+          (def n-sections (if multi-bar (length y-columns) 1))
+          (if transpose
+            (do
+              (def y1 (math/round (+ y-pixel-gridline-after (math/floor (/ bar-padding 2)))))
+              (def y2 (math/round (- y-pixel-gridline-before (math/ceil (/ bar-padding 2)))))
+              (def w1 (math/round (+ y1 (/ (* series-index (- y2 y1)) n-sections))))
+              (def w2 (math/round (+ y1 (/ (* (+ 1 series-index) (- y2 y1)) n-sections))))
+              (g/fill-rect canvas base-x (+ 1 w1) (- xr base-x) (- w2 w1 1) color))
+            (do
+              (def x1 (math/round (+ x-pixel-gridline-before (math/floor (/ bar-padding 2)))))
+              (def x2 (math/round (- x-pixel-gridline-after (math/ceil (/ bar-padding 2)))))
+              (def w1 (math/round (+ x1 (/ (* series-index (- x2 x1)) n-sections))))
+              (def w2 (math/round (+ x1 (/ (* (+ 1 series-index) (- x2 x1)) n-sections))))
+              (g/fill-rect canvas (+ 1 w1) base-y (- w2 w1 1) (- yr base-y) color)))))
+
+      :none nil)
 
     # Plot points
     (when circle-points
@@ -900,9 +1001,11 @@
         (def color (x-colors (get xs j) (get ys j) j))
         (case line-style2
           :plot
-          (g/plot-ring canvas x y point-radius color)
+          (g/plot-ring canvas (math/round x) (math/round y) point-radius color)
           :stipple
-          (g/plot-ring canvas x y point-radius color)
+          (g/plot-ring canvas (math/round x) (math/round y) point-radius color)
+          :fine-stipple
+          (g/plot-ring canvas (math/round x) (math/round y) point-radius color)
           (g/ring canvas x y (- point-radius stroke-thickness) point-radius color)))))
 
   canvas)
@@ -922,9 +1025,12 @@
   * :x-column - the name of the data frame column to use for the x axis
   * :y-column - a single column or array of column names to use for the chart
   * :x-ticks - manually set the tick marks on the X axis instead of auto-detecting them
+  * :y-ticks - manually set the tick marks on the Y axis instead of auto-detecting them
 
   Axes Styling
   * :inner-padding - the number of pixels of white space between x-min and the x-axes as well as y-min and the y-axes.
+  * :inner-padding-x - inner-padding for x-axis only
+  * :inner-padding-y - inner-padding for y-axis only
   * :x-label - optional label for the x axis
   * :y-label - optional label for the y axis
   * :grid - how to draw grid lines. One of :none, :solid, or :stipple
@@ -932,10 +1038,16 @@
   * :y-suffix - add a string suffix to each tick label on the x-axis
   * :x-prefix - add a string prefix to each tick label on the y-axis
   * :y-prefix - add a string prefix to each tick label on the y-axis
+  * :x-ticks - Array of labeled x-coordinate locations.
+  * :y-ticks - Array of labeled y-coordinate locations.
+  * :x-grid-ticks - Array of x-coordinates for grid lines.
+  * :y-grid-ticks - Array of y-coordinates for grid lines.
   * :x-minor-ticks - how many, if any, small ticks to add between each large tick mark on the x axis
   * :y-minor-ticks - how many, if any, small ticks to add between each large tick mark on the y axis
   * :x-labels-vertical - Turn x labels vertical so more can fit on the axis
   * :tick-length - how long to make major tick marks
+  * :grid-between-x - Put grid-lines between X-axis labels on the x-axis instead of on them.
+  * :grid-between-y - Put grid-lines between X-axis labels on the y-axis instead of on them.
 
   Chart Styling
   * :padding - the number of pixels of white space around various elements of the chart
@@ -945,6 +1057,7 @@
   * :scatter - set to true to disable lines connecting points
   * :legend - set to true to add a legend to the top of the chart
   * :legend-map - a dictionary mapping column names to pretty text for the chart
+  * :legend-padding - extra padding around legend area
   * :point-radius - radius of points when drawing a scatter plot
   * :line-style - How to draw lines. Can be one of :stroke, :plot, :none, :bar, :area, or :stipple. Default is :plot.
   * :line-style-per-column - Optional dictionary to override line style by y-column name.
@@ -962,19 +1075,22 @@
    font background-color text-color color-map
    point-radius
    x-min x-max y-min y-max
-   padding inner-padding title
+   padding inner-padding inner-padding-x inner-padding-y title
    circle-points
    scatter grid legend super-sample stroke-thickness
    format-x format-y
    save-as
-   legend-map
+   legend-map legend-padding
    tick-length
-   line-style line-style-per-column
+   line-style line-style-per-column bar-padding
    x-label y-label
    x-suffix x-prefix y-suffix y-prefix
    x-column y-column
-   x-ticks x-minor-ticks y-minor-ticks
-   x-labels-vertical]
+   x-ticks y-ticks x-minor-ticks y-minor-ticks
+   x-grid-ticks y-grid-ticks
+   x-labels-vertical
+   grid-between-x grid-between-y
+   transpose]
 
   # Check parameters and set defaults.
   (assert data)
@@ -992,9 +1108,24 @@
   (default line-style :plot)
   (default legend :none)
 
+  # Bar charts have some extra defaults to look better by default. Also allow for non-numeric x-coordinates.
+  # All of these defaults can be overridden.
+  (def bar-chart? (index-of line-style [:bar :multi-bar]))
+  (def x-data (assert (in data x-column)))
+  (def x-data-is-numbers? (all number? x-data))
+  (def x-data-as-numbers (if x-data-is-numbers? x-data (range (length x-data))))
+  (default grid-between-x (and bar-chart? (not transpose)))
+  (default grid-between-y (and bar-chart? transpose))
+  (default x-ticks (if (and (not x-data-is-numbers?) (not transpose)) x-data-as-numbers))
+  (default y-ticks (if (and (not x-data-is-numbers?) transpose) x-data-as-numbers))
+  (default format-x (if (and (not x-data-is-numbers?) (not transpose)) (fn [xi] (string (get x-data xi)))))
+  (default format-y (if (and (not x-data-is-numbers?) transpose) (fn [yi] (string (get x-data yi)))))
+  # Now shallow clone to replace x-data with x-data-as-numbers
+  (def data :shadow (table ;(kvs data) x-column x-data-as-numbers))
+
   # Check enums
-  (enum grid :none :solid :stipple)
-  (enum line-style :plot :stipple :stroke :bar :none :area) # - allow for dictionary of styles
+  (enum grid :none :solid :stipple :fine-stipple)
+  (enum line-style :plot :stipple :fine-stipple :stroke :bar :multi-bar :none :area) # - allow for dictionary of styles
   (enum legend :none :top :top-left :top-right :bottom-left :bottom-right)
 
   # Allow variadic shorthand
@@ -1014,7 +1145,7 @@
     (text-draw canvas (math/round (* 0.5 (- width title-width))) padding title text-color font title-scale))
 
   # Add legend if legend = :top. This makes a horizontal legend just below the title with no extra framing
-  (def legend-padding (max 4 (div padding 4)))
+  (default legend-padding (max 4 (div padding 4)))
   (when (= legend :top)
     (+= title-padding (div padding 2))
     (def view-width (- width padding padding))
@@ -1030,25 +1161,31 @@
 
   # Draw axes
   (def [x-min x-max y-min y-max] :shadow
-    (let [{:width view-width :height view-height} (g/unpack view)]
-      (calculate-data-bounds data x-column y-columns
-                             view-width view-height 20
-                             x-min x-max y-min y-max)))
+    (calculate-data-bounds data
+                           (if transpose y-columns x-column)
+                           (if transpose x-column y-columns)
+                           x-min x-max y-min y-max))
   (def [graph-view to-pixel-space _to-metric-space]
-    (draw-axes :canvas view
-               :padding padding :inner-padding inner-padding
-               :font font
-               :grid grid
-               :format-x format-x :format-y format-y
-               :x-suffix x-suffix :x-prefix x-prefix
-               :y-suffix y-suffix :y-prefix y-prefix
-               :x-min x-min :x-max x-max
-               :y-min y-min :y-max y-max
-               :x-ticks x-ticks :tick-length tick-length
-               :x-label x-label :y-label y-label
-               :x-minor-ticks x-minor-ticks
-               :y-minor-ticks y-minor-ticks
-               :x-labels-vertical x-labels-vertical))
+    (draw-axes
+      :canvas view
+      :padding padding :inner-padding inner-padding
+      :inner-padding-x inner-padding-x
+      :inner-padding-y inner-padding-y
+      :font font
+      :grid grid
+      :format-x format-x :format-y format-y
+      :x-suffix x-suffix :x-prefix x-prefix
+      :y-suffix y-suffix :y-prefix y-prefix
+      :x-min x-min :x-max x-max
+      :y-min y-min :y-max y-max
+      :x-ticks x-ticks :y-ticks y-ticks :tick-length tick-length
+      :x-grid-ticks x-grid-ticks :y-grid-ticks y-grid-ticks
+      :x-label x-label :y-label y-label
+      :x-minor-ticks x-minor-ticks
+      :y-minor-ticks y-minor-ticks
+      :x-labels-vertical x-labels-vertical
+      :grid-between-x grid-between-x :grid-between-y grid-between-y
+      :transpose transpose))
 
   # Render graph lines
   (plot-line-graph
@@ -1063,7 +1200,9 @@
     :super-sample super-sample
     :circle-points (or circle-points scatter)
     :stroke-thickness stroke-thickness
-    :point-radius point-radius)
+    :point-radius point-radius
+    :bar-padding bar-padding
+    :transpose transpose)
 
   # Draw internal legend if selected
   (when (index-of legend [:top-left :top-right :bottom-left :bottom-right])
@@ -1179,6 +1318,7 @@
 
   Axes Styling
   * :x-ticks - manually set the tick marks on the X axis instead of auto-detecting them
+  * :y-ticks - manually set the tick marks on the Y axis instead of auto-detecting them
   * :x-label - optional label for the x axis
   * :y-label - optional label for the y axis
   * :x-suffix - add a string suffix to each tick label on the x-axis
@@ -1223,7 +1363,7 @@
    legend legend-frame legend-labels
    x-label y-label
    x-suffix x-prefix y-suffix y-prefix
-   x-ticks x-minor-ticks y-minor-ticks tick-length
+   x-ticks y-ticks x-minor-ticks y-minor-ticks tick-length
    x-labels-vertical
    legend-width legend-height
    save-as]
@@ -1320,7 +1460,9 @@
                :y-suffix y-suffix :y-prefix y-prefix
                :x-min x-min :x-max x-max
                :y-min y-min :y-max y-max
-               :x-ticks x-ticks :tick-length tick-length
+               :x-ticks x-ticks :y-ticks y-ticks :tick-length tick-length
+               # TODO - enable this for nice grids
+               # :x-grid-ticks x-grid-ticks :y-grid-ticks y-grid-ticks
                :x-label x-label :y-label y-label
                :x-minor-ticks x-minor-ticks
                :y-minor-ticks y-minor-ticks
