@@ -25,7 +25,7 @@
 
 (defn check-image
   "Either save image to a directory or compare against the existing image"
-  [img file-name]
+  [img file-name &opt diff-threshold]
   (def fullpath (path/join "test" "gold" file-name))
   (def tmppath (path/join "tmp" file-name))
   (os/mkdir "tmp")
@@ -37,7 +37,28 @@
     (save fullpath img)
     (break))
   (def reference (load fullpath))
-  (assert (deep= (freeze-image reference) (freeze-image img)) (string "reference not identical to test image " file-name)))
+  (if diff-threshold
+    # Fuzzy-compare
+    (let [f-img (freeze-image img)
+          f-ref (freeze-image reference)]
+      # Compare w, h, channels, and stride
+      (assert (deep= (take 4 f-img) (take 4 f-ref)) (string "reference dimensions not identical to test image dimensions " file-name))
+      # For pointer buffer, allow for some differences given a threshold
+      # TODO - create C function(s) for image statistics
+      (def f-img-buf (get f-img 4))
+      (def f-ref-buf (get f-ref 4))
+      (def blen (length f-img-buf))
+      (var total-diff 0)
+      (var num-pixels-diff 0)
+      (for i 0 blen
+        # Compare each byte and given absdiff. No sRGB considerations.
+        (def absdiff (math/abs (- (in f-img-buf i) (in f-ref-buf i))))
+        (if (> absdiff 0) (++ num-pixels-diff))
+        (+= total-diff absdiff))
+      (def diff (/ total-diff blen))
+      (assert (< diff diff-threshold) (string/format "difference between reference and test image (%.3f) is beyond threshold (%.3f) for %s - %d pixels different" diff diff-threshold file-name num-pixels-diff)))
+    # No fuzzy-compare
+    (assert (deep= (freeze-image reference) (freeze-image img)) (string "reference not identical to test image " file-name))))
 
 (defn test-image-1
   []
@@ -378,5 +399,32 @@
     (check-image (resize canvas 192 108) "bar-chart.png")))
 
 (test-bar-chart)
+
+(defn test-tabs-newlines-simple
+  []
+  (def canvas (blank 128 128 3))
+  (draw-simple-text canvas 2 2 "Hello, world!\nabc\n\t123" white)
+  (check-image canvas "tabs_newlines_text.png"))
+
+(test-tabs-newlines-simple)
+
+(defn test-tabs-newlines-ttf
+  []
+  (def canvas (blank 256 256 3))
+  (def font (load-font "examples/fonts/Roboto-Regular.ttf" 18))
+  (draw-text canvas font 2 2 "Hello, world!\nabc\n\t123" white)
+  # TODO - decrease the diff threshold
+  (check-image canvas "tabs_newlines_ttf_text.png" 2.0))
+
+(test-tabs-newlines-ttf)
+
+(defn test-text-pinwheel
+  []
+  (def canvas (blank 200 200 3))
+  (each o [0 1 2 3]
+    (draw-simple-text canvas 100 100 "Pinwheel\npretty\n\tcool" yellow :default 1 1 o))
+  (check-image canvas "text_pinwheel.png"))
+
+(test-text-pinwheel)
 
 (end-suite)
