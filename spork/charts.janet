@@ -37,6 +37,7 @@
 ### [ ] - flame graph
 ### [ ] - packing chart (alternative to pie-charts)
 ### [x] - heat map
+### [ ] - more graphics for scatter plots besides rings.
 ### [ ] - error bars on line chart
 ### [ ] - fill between chart
 ### [ ] - attributed text for captions and annotations
@@ -104,8 +105,8 @@
   (default scale 1)
   (default orientation 0)
   # Uncomment to check text bounding boxes for layout calculations
-  #(def [w h] (text-measure text font scale orientation))
-  #(draw-frame image x y (+ x w) (+ y h) color)
+  # (def [w h] (text-measure text font scale orientation))
+  # (draw-frame image x y ((if (> orientation 1) - +) x w) ((if (even? orientation) + -) y h) color)
   (if (abstract? font)
     (g/draw-text image font x y text color scale orientation)
     (g/draw-simple-text image x y text color font scale scale orientation)))
@@ -130,15 +131,6 @@
 
 (defn- lerp [x y t] (+ (* x t) (* y (- 1 t))))
 (defn- clamp [x a b] (cond (< x a) a (< b x) b x))
-
-(defn- color-hash
-  "Given a value, generate a pseudo-random color for visualization"
-  [x &opt color-seed]
-  (default color-seed (dyn *color-seed*))
-  (def rng (math/rng (hash [x color-seed])))
-  (g/rgb (+ 0.2 (* 0.6 (math/rng-uniform rng)))
-         (+ 0.2 (* 0.6 (math/rng-uniform rng)))
-         (+ 0.2 (* 0.6 (math/rng-uniform rng)))))
 
 (defn- canvas-and-dimensions
   "Get a canvas and dimensions given canvas, width and height, where canvas or width and height can be nil."
@@ -290,7 +282,7 @@
   (def n-1-colors (- n-colors 1))
   (def srgb-colors (map g/as-srgb colors))
   (fn :interp
-    [t]
+    [t &]
     (def t :shadow (clamp t 0 1))
     (def a-index (math/floor (* t n-1-colors)))
     (def b-index (+ 1 a-index))
@@ -307,12 +299,39 @@
   [mapping]
   (fn :inverted-map [t] (mapping (- 1 t))))
 
+(defn- color-hash-impl
+  [x]
+  (def rng (math/rng (hash x)))
+  # Avoid blacks and whites
+  (g/rgb (+ 0.2 (* 0.6 (math/rng-uniform rng)))
+         (+ 0.2 (* 0.6 (math/rng-uniform rng)))
+         (+ 0.2 (* 0.6 (math/rng-uniform rng)))))
+
+(defn- color-hash
+  "Given a value, generate a pseudo-random color for visualization based on parameter t in range [0, 1]"
+  [t _x &opt color-seed]
+  (default color-seed (dyn *color-seed*))
+  # Clamp to integer so any floating point error across architecture or calculations doesn't
+  # result in a totally different color. NOTE: since this relies on the "hash" function, it may
+  # not be identical between Janet versions.
+  (def input [(math/floor (* 0x10000000 (clamp t 0 1))) color-seed])
+  (color-hash-impl input))
+
+(defn- color-hash-label
+  [_t x &opt color-seed]
+  "Given a value, generate a pseudo-random color for visualization based on a label. This lets dynamic labels
+  map to stable colors."
+  (default color-seed (dyn *color-seed*))
+  (color-hash-impl [x color-seed]))
+
 (def color-maps
   ```
   A table containing various default color maps that can be used for rendering heat map data.
   Each value is a function mapping real numbers in the range [0, 1] to colors represented as 32 bit integers.
   ```
-  @{:grayscale (make-color-map g/black g/white)
+  @{:hash color-hash
+    :hash-label color-hash-label
+    :grayscale (make-color-map g/black g/white)
     :bluescale (make-color-map 0xFF330000 g/white)
     :redscale (make-color-map 0xFF000033 g/white)
     :greenscale (make-color-map 0xFF003300 g/white)
@@ -352,16 +371,20 @@
     (indexed? cmap) (make-color-map ;cmap)
     (keyword? cmap) (assert (get color-maps cmap) "unknown color map")
     (number? cmap) (fn [&] :constant-color-map cmap)
-    (dictionary? cmap) (fn [x] :dictionary-color-map (get cmap x g/magenta))
+    (dictionary? cmap) (fn [_t x] :dictionary-color-map (get cmap x g/magenta))
     (errorf "unknown color map %v - expect function, array, tuple, table, struct, number, table, or keyword, got %v" cmap)))
+
+###
+### Argument groups
+###
 
 (defn draw-legend
   ```
   Draw a legend given a set of labels and colors
 
-  `canvas` can be either nil to skip drawing or a gfx2d/Image.
+  `canvas` can be either nil to skip drawing or a gfx2d/image.
 
-  * :background-color - the color of the background of the legend
+  * :background-color - the color of the background of the legend. Use :none to skip drawing a background.
   * :font - the font to use for legend text
   * :padding - the number of pixels to leave around all drawn content
   * :color-map - a table/struct that maps labels to colors
@@ -379,7 +402,7 @@
    frame color-seed legend-map line-color text-color]
   (default font (dyn *font* default-font))
   (default padding (dyn *padding* default-padding))
-  (default color-map color-hash)
+  (default color-map :magma)
   (default legend-map {})
   (default view-width 0)
   (default background-color (dyn *background-color* default-background-color))
@@ -397,7 +420,9 @@
   (var x padding)
   (var max-x 0)
   (def cmap (to-color-map color-map))
-  (each i labels
+  # multiply label index by this to get index as real 0-1.
+  (def factor (let [len (length labels)] (if (<= len 1) 0.5 (/ (- len 1)))))
+  (eachp [index i] labels
     (def lab (string (get legend-map i i)))
     (def [text-width _] (text-measure lab font 1))
     (def item-width (+ padding padding padding text-width swatch-size))
@@ -405,7 +430,7 @@
       (unless (= i (first labels)) (+= y spacing)) # don't skip first line
       (set x padding))
     (when canvas
-      (def color (cmap i))
+      (def color (cmap (* factor index) i))
       (g/fill-rect canvas x y swatch-size swatch-size color)
       (text-draw canvas (+ x swatch-size padding) (+ small-spacing y) lab text-color font 1))
     (+= x (+ item-width padding))
@@ -439,7 +464,7 @@
   ```
   Draw a legend that describes a heat-map color range.
 
-  `canvas` can be either nil to skip drawing or a gfx2d/Image.
+  `canvas` can be either nil to skip drawing or a gfx2d/image.
 
   * :swatch-width - width of the color gradient in pixels
   * :swatch-height - height of the color gradient in pixels
@@ -517,7 +542,7 @@
   to convert a coordinate in the metric space to the screen space. Most parameters
   are optional with sane defaults, but canvas, x-min, x-max, y-min, y-max are all required.
 
-  * :canvas - gfx2d/Image to draw the axes on
+  * :canvas - gfx2d/image to draw the axes on
   *   :width - (if no canvas provided) - make a new canvas with the given width in pixels
   *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
   * :x-label - optional label for the x axis
@@ -549,7 +574,7 @@
   * :grid-between-x - Put grid-lines between X-axis labels on the x-axis instead of on them.
   * :grid-between-y - Put grid-lines between X-axis labels on the y-axis instead of on them.
 
-  Returns a 4-tuple [view:gfx2d/Image to-pixel-space:fn to-metric-space:fn outer-canvas:gfx2d/Image]
+  Returns a 4-tuple [view:gfx2d/image to-pixel-space:fn to-metric-space:fn outer-canvas:gfx2d/image]
 
   * `view` is an image that can be used to draw inside the chart, clipped so you don't overwrite that axes.
   * `(to-pixel-space metric-x metric-y)` converts metric space coordinates to pixel space for plotting on `view`.
@@ -800,11 +825,48 @@
 ### Line Graphs
 ###
 
+(defn- get-scatter-style
+  "Get a stampable image to use for scatter plots. Either use an input image or generate one that looks nice."
+  [ss color point-radius stroke-thickness]
+  (when (= :gfx2d/image (type ss)) (break ss))
+  (def point-radius :shadow (math/round point-radius))
+  (def size (+ 1 (* 2 point-radius)))
+  (def cd point-radius) # center x and center y
+  (def img (g/blank size size 4))
+  (def border (- (math/ceil (/ point-radius 4)) 1))
+  # Should we use plotting functionality for small ticknesses?
+  (cond
+    (= ss :xplot)
+    (do
+      (def thick 0)
+      (g/plot-path img [thick thick (- size thick 1) (- size thick 1)] color)
+      (g/plot-path img [thick (- size thick 1) (- size thick 1) thick] color))
+    (= ss :x)
+    (do
+      (def thick (math/floor (/ stroke-thickness 2)))
+      (g/stroke-path img [thick thick (- size thick 1) (- size thick 1)] color thick)
+      (g/stroke-path img [thick (- size thick 1) (- size thick 1) thick] color thick))
+    (= ss :o)
+    (do
+      (def cxy (math/ceil (/ size 2)))
+      (def eps -0.01)
+      (g/ring img cxy cxy (- point-radius stroke-thickness eps) (- point-radius eps) color))
+    (= ss :oplot)
+    (do
+      (def cxy (math/floor (/ size 2)))
+      (g/plot-ring img cxy cxy point-radius color))
+    (= ss :square)
+    (g/fill-rect img 0 0 size size color)
+    (= ss :diamond)
+    (g/fill-path img [0 cd cd 0 (- size 1) cd cd (- size 1)] color)
+    (errorf "unknown scatter style %v" ss))
+  img)
+
 (defn plot-line-graph
   ```
   Plot a line graph or scatter graph on a canvas. This function does not add a set of axis, title, or chart legend, it will only plot the graph lines and points from data.
 
-  * :canvas - a gfx2d/Image to draw on
+  * :canvas - a gfx2d/image to draw on
   *   :width - (if no canvas provided) - make a new canvas with the given width in pixels
   *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
   * :to-pixel-space - optional function (f x y) -> [pixel-x pixel-y]. Used to convert the metric space to pixel space when plotting points.
@@ -843,7 +905,7 @@
 
   (def [canvas canvas-width canvas-height] :shadow (canvas-and-dimensions canvas width height))
   (default to-pixel-space (fn :convert [x y] [x y]))
-  (default color-map color-hash)
+  (default color-map :turbo)
   (default line-style-per-column {})
   (default line-style :plot)
   (default bar-padding 5)
@@ -885,8 +947,10 @@
   # Draw graph
   (def xs (get data x-column))
   (assert (indexed? xs))
+  # multiply label index by this to get index as real 0-1.
+  (def factor (let [len (length y-columns)] (if (<= len 1) 0.5 (/ (- len 1)))))
   (eachp [series-index ycol] y-columns
-    (def graph-color (cmap ycol))
+    (def graph-color (cmap (* series-index factor) ycol))
     (default x-colors (fn :default-x-colors [&] graph-color))
     (def ys (get data ycol))
 
@@ -902,6 +966,9 @@
           (array/push metric-pts x y)
           (def [x1 y1] (to-pixel-space x y))
           (array/push pts x1 y1))))
+
+    # Keep these around to know x/y coordinates of multi-bar data points on screen.
+    (def multi-bar-coords @{})
 
     # Plot lines between points
     (def line-style2 (get line-style-per-column ycol line-style))
@@ -982,40 +1049,50 @@
               (def y2 (math/round (- y-pixel-gridline-before (math/ceil (/ bar-padding 2)))))
               (def w1 (math/round (+ y1 (/ (* series-index (- y2 y1)) n-sections))))
               (def w2 (math/round (+ y1 (/ (* (+ 1 series-index) (- y2 y1)) n-sections))))
+              (put multi-bar-coords [series-index j] [xr (math/round (/ (+ w1 w2) 2))])
               (g/fill-rect canvas base-x (+ 1 w1) (- xr base-x) (- w2 w1 1) color))
             (do
               (def x1 (math/round (+ x-pixel-gridline-before (math/floor (/ bar-padding 2)))))
               (def x2 (math/round (- x-pixel-gridline-after (math/ceil (/ bar-padding 2)))))
               (def w1 (math/round (+ x1 (/ (* series-index (- x2 x1)) n-sections))))
               (def w2 (math/round (+ x1 (/ (* (+ 1 series-index) (- x2 x1)) n-sections))))
+              (put multi-bar-coords [series-index j] [(math/round (/ (+ w1 w2) 2)) yr])
               (g/fill-rect canvas (+ 1 w1) base-y (- w2 w1 1) (- yr base-y) color)))))
 
       :none nil)
 
     # Plot points
     (when circle-points
+      # Allow for different styles per column
+      (def style1 (if (dictionary? circle-points) (get circle-points ycol true) circle-points))
+      (def style (if (= true style1) :x style1))
+      (def stamps @{})
       (loop [i :range [0 (length pts) 2]]
         (def x (get pts i))
         (def y (get pts (+ 1 i)))
         (def j (div i 2))
         (def color (x-colors (get xs j) (get ys j) j))
-        (case line-style2
-          :plot
-          (g/plot-ring canvas (math/round x) (math/round y) point-radius color)
-          :stipple
-          (g/plot-ring canvas (math/round x) (math/round y) point-radius color)
-          :fine-stipple
-          (g/plot-ring canvas (math/round x) (math/round y) point-radius color)
-          (g/ring canvas x y (- point-radius stroke-thickness) point-radius color)))))
+        (def stamp-key [style color point-radius stroke-thickness]) # memoize
+        (def stamping-image
+          (if-let [res (get stamps stamp-key)]
+            res
+            (set (stamps stamp-key) (get-scatter-style ;stamp-key))))
+        (assert (= :gfx2d/image (type stamping-image)))
+        (def {:width circle-w :height circle-h} (g/unpack stamping-image))
+        # Multi-bar has different coordinates for drawing points.
+        (def [px py] (get multi-bar-coords [series-index j] [x y]))
+        (g/stamp-blend canvas stamping-image :premul
+                       (math/round (- px -0.5 (* circle-w 0.5)))
+                       (math/round (- py -0.5 (* circle-h 0.5)))))))
 
   canvas)
 
 (defn line-chart
   ```
-  Render a line chart. Returns a gfx2d/Image which can be further manipulated with the spork/gfx2d module.
+  Render a line chart. Returns a gfx2d/image which can be further manipulated with the spork/gfx2d module.
 
   Basic Parameters
-  * :canvas - a gfx2d/Image to draw on
+  * :canvas - a gfx2d/image to draw on
   *   :width - (if no canvas provided) - make a new canvas with the given width in pixels
   *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
   * :data - a data frame to use for data
@@ -1051,7 +1128,7 @@
 
   Chart Styling
   * :padding - the number of pixels of white space around various elements of the chart
-  * :background-color - color of background, defaults to white
+  * :background-color - color of background, defaults to white. Use :none to skip drawing a background.
   * :text-color - color of text, defaults to black
   * :color-map - a dictionary mapping columns to colors. By default will hash column name to pseudo-random colors
   * :scatter - set to true to disable lines connecting points
@@ -1099,7 +1176,7 @@
   (default y-column (drop 1 skeys))
   (default padding (dyn *padding* default-padding))
   (default point-radius 3)
-  (default color-map color-hash)
+  (default color-map :turbo)
   (default background-color (dyn *background-color* default-background-color))
   (default text-color (dyn *text-color* default-text-color))
   (default font (dyn *font* default-font))
@@ -1237,7 +1314,7 @@
   Render a heat map on a set of axis. Will nicely fill the passed in image, so use a subview to draw to a section of the chart.
 
   Basic Parameters
-  * :canvas - A gfx2d/Image to draw on
+  * :canvas - A gfx2d/image to draw on
   *   :width - (if no canvas provided) - make a new canvas with the given width in pixels
   *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
   * :color-fn - Function `(color-fn x y)` that returns a gfx2d color (32 bit integer) used to color each cell in the heat-map. If color-fn evaluates to a falsey value, that cell will be left blank.
@@ -1298,10 +1375,10 @@
   Generate a heat map.
 
   Basic Parameters
-  * :canvas - A gfx2d/Image to draw on
+  * :canvas - A gfx2d/image to draw on
   *   :width - (if no canvas provided) - make a new canvas with the given width in pixels
   *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
-  * :color-map - a color map keyword or function used to map numbers 0
+  * :color-map - a color map keyword or function used to map numbers in the range [0, 1] to a color.
   * :save-as - optional path to save the chart
 
   Function Callback Input
@@ -1338,7 +1415,7 @@
   * :title-font - font used to draw title. Defaults to font.
   * :text-color - color of axes and title text
   * :padding - Number of pixels to separate various elements of the chart
-  * :background-color - chart background color
+  * :background-color - chart background color. Use :none to skip drawing a background.
   * :legend - one of :top, :bottom, :left, :right, :top-left, :top-right, :bottom-left, :bottom-right, or :none
   * :legend-labels - an array of evenly-spaced markers to put on the color map legend.
   * :legend-width - width of color map gradient in the legend in pixels
@@ -1378,8 +1455,7 @@
   (default tick-length 0)
 
   # Allow a few ways to populate the heat-map with data
-  (default color-map :magma)
-  (def color-map :shadow (to-color-map color-map))
+  (def color-map :shadow (to-color-map (or color-map :magma)))
   (default data [[]])
   (default xs (or (and num-columns (range num-columns)) (sort (keys data))))
   (default ys (range (or num-rows (length (get data (first xs))))))
@@ -1501,5 +1577,177 @@
   # Save to file
   (when save-as
     (g/save save-as canvas))
+
+  canvas)
+
+###
+### Packing chart (area chart) - show relative sizes of things by area.
+###
+
+(defn- second [xs] (get xs 1))
+(defn- tab-to-df
+  "convert a table/struct to a 2 column data-frame."
+  [x]
+  (def xs @[])
+  (def ys @[])
+  (eachp [k v] x (array/push xs k) (array/push ys v))
+  @{:x xs :y ys})
+
+(defn plot-packing-chart
+  ```
+  Draw a packing chart (relative area chart). Plot boxes for each value who sizes are proportianal to the value
+  they represent. A more versatile and compact alternative to pie charts, especially when there are many categories.
+  Returns either a new gfx2d/image or the passed-in :canvas.
+
+  Basic Parameters:
+  * :canvas - A gfx2d/image to draw on
+  *   :width - (if no canvas provided) - make a new canvas with the given width in pixels
+  *   :height - (if no canvas provided) - make a new canvas with the given height in pixels
+  * :color-map - a color map keyword or function used to map numbers in the range [0, 1] to a color.
+
+  Data Frame Input:
+  * :data - a dataframe table that contains a grid of cell
+  * :x-column - a column name to use a the category identifiers. Defaults to the first column.
+  * :y-column - a column name to use for the area quantities. Defaults to the second column
+  * :c-column - a column name to use for color grading. Defaults to the same as the y-column, but mapped to a range from 0 to 1.
+
+  Data Table Input:
+  * :data-map - A table or struct that maps keys as categories to values as proportional rectangle areas.
+
+  Layout Parameters:
+  * :omega - a number between 0 and 1 used to decide how to split rectangular areas. The default is 0.5
+  * :sort-bins - If true, will sort bins from largest to smallest before layout. This usually results in better-looking charts. Default is true.
+       For custom bin ordering before layout, use a dataframe input, set sort-bins to false, and order the rows as desired.
+
+  Color and Theme:
+  * :font - Font to use to draw text inside areas.
+  * :no-text-resize - By default, text will be scaled to fill the space inside each area. Enabling this option keeps all text the same scale.
+  * :text-color - Color to draw text inside areas. By default, will choose white or black to maximize contrast.
+  * :padding - Number of pixels / 2 between areas.
+  * :inner-padding - Minimum number of pixels between area text and the area border.
+  * :background-color - Background color of canvas. Use :none to skip drawing a background.
+  ```
+  [&named
+   canvas width height
+   data-map
+   data x-column y-column c-column
+   padding inner-padding
+   background-color
+   text-color
+   font color-map
+   omega
+   no-text-resize
+   sort-bins]
+
+  (def [canvas canvas-w canvas-h] :shadow (canvas-and-dimensions canvas width height))
+  (def canvas (g/blank canvas-w canvas-h 4))
+  (default padding 2)
+  (default inner-padding 2)
+  (default background-color (dyn *background-color* default-background-color))
+  (default color-map :magma)
+  (default font (dyn *font* default-font))
+  (default sort-bins true)
+  (def cmap (to-color-map color-map))
+
+  # Normalize input data
+  (default data (tab-to-df (assert data-map "need :data or :data-map argument")))
+  (def skeys (sort (keys data)))
+  (default x-column (first skeys))
+  (default y-column (get skeys 1))
+  (def xs (assert (get data x-column)))
+  (def ys (assert (get data y-column)))
+
+  # Allow a custom color column, but use the y-column by default with a reasonable color ramp.
+  (def max-value (max-of ys))
+  (def min-value (min-of ys))
+  (def value-range (- max-value min-value))
+  (def color-ramp-slope (cond c-column 1 (not= 0 value-range) (/ value-range) 0))
+  (def color-ramp-offset (cond c-column 0 (not= 0 value-range) (- (/ min-value value-range)) 0.5))
+  (default c-column y-column)
+  (def cs (assert (get data c-column)))
+
+  # Use zipped data for sorting
+  (def zipped-data (map tuple xs ys cs))
+
+  (var custom-draw nil)
+
+  # Preprocess data
+  (each y ys (assert (>= y 0) "cannot have area measurements less than 0"))
+  (def total-area (sum ys))
+  (if sort-bins
+    (sort-by |(- (get $ 1)) zipped-data))
+
+  (defn do-branch
+    [x y w h categories]
+
+    # Boxes are too small
+    (if (<= w (+ padding padding)) (break))
+    (if (<= h (+ padding padding)) (break))
+
+    # Leaf cases
+    (when (empty? categories) (break))
+    (when (= 1 (length categories))
+      (def [cat area colort] (first categories))
+      (when custom-draw (break (custom-draw x y w h cat area colort)))
+      (def text (string cat))
+      (def t (+ color-ramp-offset (* color-ramp-slope colort)))
+      (def color (cmap t cat))
+      (def tcolor (or text-color (if (< 0.6 (color-value color)) g/black g/white))) # black or white, maximizing contrast
+      (g/fill-rect canvas (+ padding x) (+ padding y) (- w padding padding 1) (- h padding padding 1) color)
+      (def [tw th] (text-measure text font))
+      (def wlimit (- w inner-padding inner-padding padding padding))
+      (def hlimit (- h inner-padding inner-padding padding padding))
+      (def noh (or (> th hlimit) (> tw wlimit)))
+      (def nov (or (> tw hlimit) (> th wlimit)))
+      (if (and noh nov) (break)) # TODO - other things besides omit label?
+      (def orient (if noh 1 0))
+      # Scale up text to fill rectangle
+      (def tscale (if no-text-resize 1
+                    (max 1 (math/floor (- (min (/ (case orient 0 w h) tw)
+                                               (/ (case orient 0 h w) th))
+                                          0.2)))))
+      (def tw (* tw tscale))
+      (def th (* th tscale))
+      (text-draw canvas
+                 (+ x (div (- w (case orient 0 tw th)) 2))
+                 (+ y (div (- h (case orient 0 th (- tw))) 2))
+                 text tcolor font tscale orient)
+      (break))
+
+    # Group categories for split
+    (def split-dir (if (>= w h) :h :v))
+    (def lhs @[])
+    (def total-weight (sum (map second categories)))
+    # TODO play with this parameter, make it a function of w, h, number of categories, etc.
+    (default omega 0.5)
+    (def split-weight (* omega total-weight))
+    (var weight 0)
+    # Don't check last to ensure a split
+    (loop [ci :range [0 (- (length categories) 1)] :while (< weight split-weight)]
+      (def c (get categories ci))
+      (def [_ area] c)
+      (array/push lhs c)
+      (+= weight area))
+    (def rhs (drop (length lhs) categories))
+    (def fraction (/ weight total-weight))
+    (def inv-fraction (- 1 fraction))
+
+    # Split
+    (def ish (= :h split-dir))
+    (def left-x x)
+    (def left-y y)
+    (def left-w (math/round (* (if ish fraction 1) w)))
+    (def left-h (math/round (* (if ish 1 fraction) h)))
+    (def right-x (if ish (+ x left-w) x))
+    (def right-y (if ish y (+ y left-h)))
+    (def right-w (if ish (- w left-w) w))
+    (def right-h (if ish h (- h left-h)))
+    (do-branch right-x right-y right-w right-h rhs)
+    (do-branch left-x left-y left-w left-h lhs))
+
+  # Initial recursive call
+  (when (not= :none background-color)
+    (g/fill-rect canvas 0 0 canvas-w canvas-h background-color))
+  (do-branch 0 0 canvas-w canvas-h zipped-data)
 
   canvas)
