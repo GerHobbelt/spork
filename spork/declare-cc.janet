@@ -328,8 +328,15 @@
     (default target "build")
     (build-rules/build-run e target (dyn :workers))
     (postbuild))
-  (defn install [manifest &]
-    # (build) - removed since install in janet/src/boot/boot.janet calls build in the install hook
+  (defn uninstall [&opt manifest &]
+    (when (not manifest)
+      # The hook was called manually, do what the user meant
+      (bundle/uninstall name)))
+  (defn install [&opt manifest &]
+    (when (not manifest)
+      # The hook was called manually not in the usual flow, but let's just do
+      # what the user meant. Create the manifest and install the package.
+      (break (bundle/install ".")))
     (with-dyns [*install-manifest* manifest]
       (preinstall)
       (build-rules/build-run e "install" (dyn :workers))
@@ -356,7 +363,12 @@
     (postclean))
   (defn run-task [task-name]
     (build-rules/build-run e task-name (dyn :workers)))
+  (defn reinstall [&]
+    # Only used for a manually hook call
+    (bundle/replace name "."))
   (defglobal 'install install)
+  (defglobal 'uninstall uninstall)
+  (defglobal 'reinstall reinstall)
   (defglobal 'build build)
   (defglobal 'check check)
   (defglobal 'rule-tree rule-tree)
